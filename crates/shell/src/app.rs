@@ -790,6 +790,7 @@ impl App {
                     self.refresh_power();
                 }
             }
+            Ev::PowerScheme => self.refresh_power(),
             Ev::Explorer => {
                 // A new taskbar knows nothing about the old one, nor about our strips.
                 if !self.run.trial {
