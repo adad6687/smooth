@@ -10,6 +10,8 @@ use windows::Win32::Devices::Properties::DEVPKEY_Device_FriendlyName;
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::Endpoints::*;
 use windows::Win32::Media::Audio::*;
+use windows::Win32::Media::KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE};
+use windows::Win32::Media::Multimedia::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT};
 use windows::Win32::System::Com::*;
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -393,6 +395,79 @@ fn rank(app: &str, playing: &[Session], peak: f32, usual: bool) -> (bool, bool, 
     (playing.iter().any(its), usual && peak > 0.0, peak)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SampleFormat {
+    F32,
+    I16,
+    I24,
+    I32,
+}
+
+fn sample_format(tag: u16, bits: u16, subformat: Option<GUID>) -> Option<SampleFormat> {
+    match tag as u32 {
+        WAVE_FORMAT_IEEE_FLOAT if bits == 32 => Some(SampleFormat::F32),
+        WAVE_FORMAT_PCM => match bits {
+            16 => Some(SampleFormat::I16),
+            24 => Some(SampleFormat::I24),
+            32 => Some(SampleFormat::I32),
+            _ => None,
+        },
+        WAVE_FORMAT_EXTENSIBLE => match (subformat?, bits) {
+            (g, 32) if g == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT => Some(SampleFormat::F32),
+            (g, 16) if g == KSDATAFORMAT_SUBTYPE_PCM => Some(SampleFormat::I16),
+            (g, 24) if g == KSDATAFORMAT_SUBTYPE_PCM => Some(SampleFormat::I24),
+            (g, 32) if g == KSDATAFORMAT_SUBTYPE_PCM => Some(SampleFormat::I32),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+unsafe fn inspect_format(f: *const WAVEFORMATEX) -> Option<(usize, f32, usize, SampleFormat)> {
+    let channels = (*f).nChannels as usize;
+    let rate = (*f).nSamplesPerSec as f32;
+    let bits = (*f).wBitsPerSample;
+    let stride = (*f).nBlockAlign as usize;
+    let subformat =
+        if (*f).wFormatTag as u32 == WAVE_FORMAT_EXTENSIBLE && (*f).cbSize >= 22 { Some(std::ptr::read_unaligned(std::ptr::addr_of!((*(f as *const WAVEFORMATEXTENSIBLE)).SubFormat))) } else { None };
+    let fmt = sample_format((*f).wFormatTag, bits, subformat)?;
+    let bytes_per_sample = (bits / 8) as usize;
+    (channels > 0 && rate > 0.0 && bytes_per_sample > 0 && stride >= channels * bytes_per_sample).then_some((channels, rate, stride, fmt))
+}
+
+fn decode_mono_frame(frame: &[u8], channels: usize, fmt: SampleFormat) -> f32 {
+    let (bytes, mut sum) = (
+        match fmt {
+            SampleFormat::F32 | SampleFormat::I32 => 4,
+            SampleFormat::I24 => 3,
+            SampleFormat::I16 => 2,
+        },
+        0.0f32,
+    );
+    for ch in 0..channels {
+        let Some(s) = frame.get(ch * bytes..(ch + 1) * bytes) else { break };
+        let v = match fmt {
+            SampleFormat::F32 => {
+                let x = f32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+                if x.is_finite() {
+                    x
+                } else {
+                    0.0
+                }
+            }
+            SampleFormat::I16 => i16::from_le_bytes([s[0], s[1]]) as f32 / 32768.0,
+            SampleFormat::I24 => {
+                let raw = ((s[0] as i32) | ((s[1] as i32) << 8) | ((s[2] as i32) << 16)) << 8 >> 8;
+                raw as f32 / 8_388_608.0
+            }
+            SampleFormat::I32 => i32::from_le_bytes([s[0], s[1], s[2], s[3]]) as f32 / 2_147_483_648.0,
+        };
+        sum += v;
+    }
+    let scale = if channels <= 2 { channels as f32 } else { (channels as f32).sqrt() };
+    sum / scale.max(1.0)
+}
+
 const N: usize = 1024;
 fn capture(me: u32, app: &str, post: &Post<[f32; BANDS]>, flat: &mut bool) -> Result<()> {
     unsafe {
@@ -401,14 +476,13 @@ fn capture(me: u32, app: &str, post: &Post<[f32; BANDS]>, flat: &mut bool) -> Re
         let here = take(d.GetId()?);
         let c: IAudioClient = d.Activate(CLSCTX_ALL, None)?;
         let f = c.GetMixFormat()?;
-        let (channels, rate, bits) = ((*f).nChannels as usize, (*f).nSamplesPerSec as f32, (*f).wBitsPerSample);
+        let info = inspect_format(f);
         let r = c.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 2_000_000, 0, f, None);
         CoTaskMemFree(Some(f as _));
         r?;
-        // The shared mix is always 32-bit float.
-        if bits != 32 || channels == 0 {
+        let Some((channels, rate, stride, fmt)) = info else {
             return Ok(());
-        }
+        };
         let cap: IAudioCaptureClient = c.GetService()?;
         c.Start()?;
         let mut ring = vec![0f32; N];
@@ -424,10 +498,17 @@ fn capture(me: u32, app: &str, post: &Post<[f32; BANDS]>, flat: &mut bool) -> Re
                 let (mut p, mut n, mut flags) = (std::ptr::null_mut(), 0u32, 0u32);
                 cap.GetBuffer(&mut p, &mut n, &mut flags, None, None)?;
                 let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || p.is_null();
-                for i in 0..n as usize {
-                    let s = if silent { 0.0 } else { (0..channels).map(|k| *(p as *const f32).add(i * channels + k)).sum::<f32>() / channels as f32 };
-                    ring[at] = s;
-                    at = (at + 1) % N;
+                if silent {
+                    for _ in 0..n as usize {
+                        ring[at] = 0.0;
+                        at = (at + 1) % N;
+                    }
+                } else {
+                    let bytes = std::slice::from_raw_parts(p as *const u8, n as usize * stride);
+                    for i in 0..n as usize {
+                        ring[at] = decode_mono_frame(&bytes[i * stride..(i + 1) * stride], channels, fmt);
+                        at = (at + 1) % N;
+                    }
                 }
                 any |= n > 0 && !silent;
                 cap.ReleaseBuffer(n)?;
@@ -450,7 +531,7 @@ fn capture(me: u32, app: &str, post: &Post<[f32; BANDS]>, flat: &mut bool) -> Re
 const SILENCE: f32 = -120.0;
 /// How far below its loudest moments a band can drop before its bar lies flat, in dB. Music as it is sold today stays
 /// within a few dB, so measured against full scale the bars would hardly move.
-const SPAN: f32 = 22.0;
+const SPAN: f32 = 14.0;
 /// Anything whose peaks are lower than this is shown as quiet, not blown up.
 const FAINT: f32 = -38.0;
 
@@ -470,16 +551,16 @@ impl Dance {
     /// Called about 30 times a second. `None`: still flat, nothing new to show.
     fn step(&mut self, db: [f32; BANDS]) -> Option<[f32; BANDS]> {
         for (t, db) in self.top.iter_mut().zip(db) {
-            // It takes some ten seconds to get used to a quieter song.
-            *t = (*t - 0.1).max(db).max(FAINT);
+            // Track recent peaks quickly enough that quieter passages stay lively.
+            *t = (*t - 0.15).max(db).max(FAINT);
         }
         let loudest = self.top.iter().copied().fold(FAINT, f32::max);
         for ((o, db), t) in self.out.iter_mut().zip(db).zip(self.top) {
             // Mostly against its own peaks, and a little against the loudest band, so that a deep voice still looks deep.
             let top = t * 0.8 + loudest * 0.2;
             let now = ((db - top) / SPAN + 1.0).clamp(0.0, 1.0);
-            // Up at once, down gently.
-            *o = if now > *o { *o + (now - *o) * 0.65 } else { *o * 0.7 + now * 0.3 };
+            // Up at once, down briskly.
+            *o = if now > *o { *o + (now - *o) * 0.78 } else { *o * 0.55 + now * 0.45 };
         }
         if self.out.iter().all(|v| *v < 0.01) {
             self.out = [0.0; BANDS];
@@ -584,5 +665,54 @@ mod tests {
         assert!(rank(app, &[s("Spotify.exe", false)], 0.0, false) < rank(app, &game, 0.9, true));
         assert!(rank("308046B0AF4A39CB", &spotify, 0.9, false) < rank("308046B0AF4A39CB", &game, 0.1, true));
         assert!(rank("308046B0AF4A39CB", &spotify, 0.9, false) > rank("308046B0AF4A39CB", &[], 0.0, true));
+    }
+
+    #[test]
+    fn decodes_pcm_and_extensible_sample_formats() {
+        assert_eq!(sample_format(WAVE_FORMAT_IEEE_FLOAT as u16, 32, None), Some(SampleFormat::F32));
+        assert_eq!(sample_format(WAVE_FORMAT_PCM as u16, 16, None), Some(SampleFormat::I16));
+        assert_eq!(sample_format(WAVE_FORMAT_PCM as u16, 24, None), Some(SampleFormat::I24));
+        assert_eq!(sample_format(WAVE_FORMAT_PCM as u16, 32, None), Some(SampleFormat::I32));
+        assert_eq!(sample_format(WAVE_FORMAT_EXTENSIBLE as u16, 32, Some(KSDATAFORMAT_SUBTYPE_IEEE_FLOAT)), Some(SampleFormat::F32));
+        assert_eq!(sample_format(WAVE_FORMAT_EXTENSIBLE as u16, 24, Some(KSDATAFORMAT_SUBTYPE_PCM)), Some(SampleFormat::I24));
+        assert_eq!(sample_format(WAVE_FORMAT_PCM as u16, 8, None), None);
+        assert_eq!(sample_format(WAVE_FORMAT_EXTENSIBLE as u16, 32, None), None);
+
+        let f32_frame = [0.5f32.to_le_bytes(), f32::NAN.to_le_bytes()].concat();
+        assert!((decode_mono_frame(&f32_frame, 2, SampleFormat::F32) - 0.25).abs() < 1e-6);
+
+        let i16_frame = [16_384i16.to_le_bytes(), (-16_384i16).to_le_bytes()].concat();
+        assert!(decode_mono_frame(&i16_frame, 2, SampleFormat::I16).abs() < 1e-6);
+
+        // Positive half-scale 24-bit sample: 0x400000.
+        let i24_pos = [0x00u8, 0x00, 0x40];
+        let i24_neg = [0x00u8, 0x00, 0xC0];
+        assert!((decode_mono_frame(&i24_pos, 1, SampleFormat::I24) - 0.5).abs() < 1e-6);
+        assert!((decode_mono_frame(&i24_neg, 1, SampleFormat::I24) + 0.5).abs() < 1e-6);
+
+        let i32_frame = [1_073_741_824i32.to_le_bytes()].concat();
+        assert!((decode_mono_frame(&i32_frame, 1, SampleFormat::I32) - 0.5).abs() < 1e-6);
+
+        // Stereo signal on a 7.1 endpoint uses sqrt(8) downmix instead of dividing by 8.
+        let mut surround = vec![0u8; 8 * 2];
+        surround[0..2].copy_from_slice(&16_384i16.to_le_bytes());
+        surround[2..4].copy_from_slice(&16_384i16.to_le_bytes());
+        let expected = 1.0 / 8.0f32.sqrt();
+        assert!((decode_mono_frame(&surround, 8, SampleFormat::I16) - expected).abs() < 1e-4);
+    }
+
+    #[test]
+    fn compressed_loud_music_still_moves_the_bars() {
+        let mut d = Dance { top: [-6.0; BANDS], ..Default::default() };
+        let heights: Vec<f32> = (0..160)
+            .filter_map(|i| {
+                let db = if i % 8 < 3 { -6.0 } else { -12.0 };
+                d.step([db; BANDS])
+            })
+            .skip(80)
+            .map(|v| v[0])
+            .collect();
+        let swing = heights.iter().copied().fold(0.0, f32::max) - heights.iter().copied().fold(1.0, f32::min);
+        assert!(swing > 0.25, "swing={swing}");
     }
 }
