@@ -107,6 +107,10 @@ pub fn draw(ui: &mut Ui) {
             list.cut_bottom(6.0);
         }
         let rows = rows(st, on);
+        if on == Tab::Notes && rows > 0 {
+            ui.button(list.cut_bottom(28.0).center(170.0, 28.0), None, tr("Clear everything"), Kind::Quiet, Act::NotesClear);
+            list.cut_bottom(6.0);
+        }
         if rows == 0 {
             match on {
                 Tab::Stash => ui.empty(list, g::STASH, tr("Nothing here yet"), tr("What you copy waits here for you")),
@@ -119,7 +123,7 @@ pub fn draw(ui: &mut Ui) {
                 Tab::Notes => ui.empty(list, g::BELL, tr("No notifications"), tr("Enjoy the quiet")),
             }
         } else {
-            let extra = if on == Tab::Todo { 0.0 } else { 34.0 };
+            let extra = if on == Tab::Stash { 34.0 } else { 0.0 };
             ui.out.body = Some((list, rows as f32 * row_height(on) + extra));
         }
     }
@@ -346,7 +350,6 @@ pub fn body(ui: &mut Ui) {
                 let body = if n.body.is_empty() { n.app.clone() } else { n.body.replace('\n', " ") };
                 ui.p.text(&body, rect(r.x, r.y + 25.0, r.w, 32.0), smooth_compose::TextStyle { size: 12.0, weight: 400, align: Align::Left, color: c.dim, wrap: true });
             }
-            ui.button(a.center(170.0, 28.0), None, tr("Clear everything"), Kind::Quiet, Act::NotesClear);
         }
     }
 }
@@ -428,4 +431,61 @@ fn calendar(ui: &mut Ui, mut a: Rect) {
     a.cut_top(8.0);
     let hint = if st.day == today { tr("Add to today: lunch 13:00") } else { tr("Add to this day: lunch 13:00") };
     ui.field(a.cut_top(40.0), Field::Agenda, hint, Some(g::ADD), 13.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_everything_stays_in_chrome_for_many_notifications() {
+        use windows::Win32::System::WinRT::*;
+        let queue = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
+        let _queue = unsafe { CreateDispatcherQueueController(queue) }.unwrap();
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let mut st = State::new(Default::default(), look);
+        st.tab = Tab::Notes;
+        let ctx = Ctx { apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
+        let (w, h) = size(&st, ctx);
+        let gfx = smooth_compose::Gfx::new().unwrap();
+
+        let mut empty_clear = false;
+        gfx.offscreen(w.ceil() as u32, h.ceil() as u32, 1.0, |p| {
+            p.inner(rect(0.0, 0.0, w, h), |p| {
+                let mut ui = Ui::new(p, &st, ctx);
+                draw(&mut ui);
+                empty_clear = ui.out.spots.iter().any(|s| matches!(s.act, Act::NotesClear));
+            })
+        })
+        .unwrap();
+        assert!(!empty_clear);
+
+        for id in 1..=5u32 {
+            st.notes.push(smooth_platform::notify::Note { id, app: "Mail".into(), aumid: "MSEdge".into(), title: format!("Message {id}"), body: "Body".into(), at: 100, face: None, link: None });
+        }
+        let mut chrome_clear = None;
+        let mut body_out = None;
+        let mut body_clear = false;
+        gfx.offscreen(w.ceil() as u32, h.ceil() as u32, 1.0, |p| {
+            p.inner(rect(0.0, 0.0, w, h), |p| {
+                let mut ui = Ui::new(p, &st, ctx);
+                draw(&mut ui);
+                chrome_clear = ui.out.spots.iter().find(|s| matches!(s.act, Act::NotesClear)).map(|s| s.r);
+                body_out = ui.out.body;
+            });
+            if let Some((area, height)) = body_out {
+                p.inner(rect(0.0, 0.0, area.w, height), |p| {
+                    let mut ui = Ui::new(p, &st, ctx);
+                    body(&mut ui);
+                    body_clear = ui.out.spots.iter().any(|s| matches!(s.act, Act::NotesClear));
+                });
+            }
+        })
+        .unwrap();
+        let clear = chrome_clear.expect("Clear everything must stay visible in draw() chrome");
+        let (list, body_h) = body_out.expect("scroll body expected");
+        assert!(clear.y >= list.bottom(), "button sits below the scrollable list viewport");
+        assert_eq!(body_h, 5.0 * row_height(Tab::Notes));
+        assert!(!body_clear, "button must not be duplicated inside the scroll body");
+    }
 }
