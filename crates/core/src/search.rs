@@ -6,7 +6,8 @@ pub fn fold(c: char) -> char {
         'ć' | 'ç' | 'č' => 'c',
         'ď' | 'đ' => 'd',
         'ę' | 'é' | 'è' | 'ê' | 'ë' | 'ě' => 'e',
-        'í' | 'ì' | 'î' | 'ï' => 'i',
+        'ğ' => 'g',
+        'í' | 'ì' | 'î' | 'ï' | 'ı' => 'i',
         'ł' | 'ľ' | 'ĺ' => 'l',
         'ń' | 'ñ' | 'ň' => 'n',
         'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' | 'ő' => 'o',
@@ -116,7 +117,7 @@ pub fn as_url(q: &str) -> Option<String> {
     let host = q.split(['/', '?', '#']).next()?;
     let (host, port) = host.split_once(':').unwrap_or((host, "443"));
     let tld = host.rsplit('.').next()?.to_ascii_lowercase();
-    let known = ["com", "org", "net", "io", "dev", "pl", "eu", "de", "uk", "app", "ai", "gg", "tv", "me", "co", "gov", "edu", "xyz", "rs"];
+    let known = ["com", "org", "net", "io", "dev", "pl", "tr", "eu", "de", "uk", "app", "ai", "gg", "tv", "me", "co", "gov", "edu", "xyz", "rs"];
     (host.contains('.') && !host.starts_with('.') && !host.contains('@') && port.parse::<u16>().is_ok() && known.contains(&tld.as_str())).then(|| format!("https://{q}"))
 }
 
@@ -141,9 +142,18 @@ mod tests {
     }
     #[test]
     fn accents_need_not_be_typed() {
-        for (typed, name) in
-            [("priklad", "Příklad"), ("tazky", "Ťažký"), ("dabel", "Ďábel"), ("lubica", "Ľubica"), ("erzsebet furdo", "Erzsébet Fürdő"), ("stiri tari", "Știri Țări"), ("dorde", "Đorđe")]
-        {
+        for (typed, name) in [
+            ("priklad", "Příklad"),
+            ("tazky", "Ťažký"),
+            ("dabel", "Ďábel"),
+            ("lubica", "Ľubica"),
+            ("erzsebet furdo", "Erzsébet Fürdő"),
+            ("stiri tari", "Știri Țări"),
+            ("dorde", "Đorđe"),
+            ("ag", "Ağ"),
+            ("yazici", "Yazıcı"),
+            ("duvar kagidi", "Duvar kâğıdı"),
+        ] {
             assert!(score(typed, name).is_some(), "{typed}");
             assert_eq!(score(typed, name), score(name, name), "{typed}");
         }
@@ -151,6 +161,7 @@ mod tests {
     #[test]
     fn urls_and_shortcuts() {
         assert_eq!(as_url("github.com/x").as_deref(), Some("https://github.com/x"));
+        assert_eq!(as_url("example.com.tr").as_deref(), Some("https://example.com.tr"));
         assert_eq!(as_url("notes.txt"), None);
         assert_eq!(as_url("hello world.com"), None);
         for q in ["GITHUB.COM", "example.com:8443/x", "example.com?q=a.b", "example.com#top"] {
