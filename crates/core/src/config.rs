@@ -206,6 +206,8 @@ pub struct Bar {
     pub start_pins: Option<Vec<String>>,
     /// Persistent notification icon identities, in the order they were pinned.
     pub tray_pins: Vec<String>,
+    /// Notification icon identities hidden from the bar and Quick settings.
+    pub hidden_tray: Vec<String>,
 }
 
 impl Bar {
@@ -213,11 +215,41 @@ impl Bar {
         if self.tray_pins.iter().any(|k| k == key) {
             self.tray_pins.retain(|k| k != key);
         } else {
+            self.hidden_tray.retain(|k| k != key);
             self.tray_pins.push(key.to_owned());
             if !self.order.contains(&Island::Tray) {
                 let at = self.order.iter().position(|i| *i == Island::Status).unwrap_or(0);
                 self.order.insert(at, Island::Tray);
             }
+        }
+    }
+
+    pub fn toggle_tray_hidden(&mut self, key: &str) {
+        if self.hidden_tray.iter().any(|k| k == key) {
+            self.hidden_tray.retain(|k| k != key);
+        } else {
+            self.tray_pins.retain(|k| k != key);
+            self.hidden_tray.push(key.to_owned());
+        }
+    }
+
+    fn tray_pin_neighbor(&self, key: &str, visible: &[String], delta: isize) -> Option<(usize, usize)> {
+        if delta == 0 {
+            return None;
+        }
+        let from = self.tray_pins.iter().position(|k| k == key)?;
+        let matches = |k: &String| visible.is_empty() || visible.iter().any(|v| v == k);
+        let to = if delta < 0 { (0..from).rev().find(|&i| matches(&self.tray_pins[i]))? } else { (from + 1..self.tray_pins.len()).find(|&i| matches(&self.tray_pins[i]))? };
+        Some((from, to))
+    }
+
+    pub fn tray_pin_can_move(&self, key: &str, visible: &[String], delta: isize) -> bool {
+        self.tray_pin_neighbor(key, visible, delta).is_some()
+    }
+
+    pub fn move_tray_pin(&mut self, key: &str, visible: &[String], delta: isize) {
+        if let Some((from, to)) = self.tray_pin_neighbor(key, visible, delta) {
+            self.tray_pins.swap(from, to);
         }
     }
 }
@@ -356,6 +388,7 @@ impl Default for Bar {
             icons: BTreeMap::new(),
             start_pins: None,
             tray_pins: vec![],
+            hidden_tray: vec![],
         }
     }
 }
@@ -519,6 +552,42 @@ mod tests {
         c.bar.toggle_tray_pin("app:chat:1");
         assert_eq!(c.bar.order.last(), Some(&Island::Tray));
         assert_eq!(c.bar.order.iter().filter(|i| **i == Island::Tray).count(), 1);
+    }
+
+    #[test]
+    fn hidden_tray_icons_unpin_and_round_trip() {
+        let mut c = Config::default();
+        c.bar.toggle_tray_pin("app:one");
+        c.bar.toggle_tray_hidden("app:one");
+        assert!(c.bar.tray_pins.is_empty());
+        assert_eq!(c.bar.hidden_tray, ["app:one"]);
+        assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
+        c.bar.toggle_tray_pin("app:one");
+        assert!(c.bar.hidden_tray.is_empty());
+        assert_eq!(c.bar.tray_pins, ["app:one"]);
+        c.bar.toggle_tray_hidden("app:two");
+        assert_eq!(c.bar.hidden_tray, ["app:two"]);
+        c.bar.toggle_tray_hidden("app:two");
+        assert!(c.bar.hidden_tray.is_empty());
+    }
+
+    #[test]
+    fn pinned_tray_icons_can_be_reordered_across_offline_entries() {
+        let mut c = Config::default();
+        for k in ["a", "offline", "b", "c"] {
+            c.bar.toggle_tray_pin(k);
+        }
+        let visible = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        assert!(!c.bar.tray_pin_can_move("a", &visible, -1));
+        assert!(c.bar.tray_pin_can_move("a", &visible, 1));
+        assert!(c.bar.tray_pin_can_move("c", &visible, -1));
+        assert!(!c.bar.tray_pin_can_move("c", &visible, 1));
+        c.bar.move_tray_pin("a", &visible, 1);
+        assert_eq!(c.bar.tray_pins, ["b", "offline", "a", "c"]);
+        c.bar.move_tray_pin("c", &visible, -1);
+        assert_eq!(c.bar.tray_pins, ["b", "offline", "c", "a"]);
+        assert!(!c.bar.tray_pin_can_move("b", &visible, -1));
+        assert!(!c.bar.tray_pin_can_move("a", &visible, 1));
     }
     #[test]
     fn languages_round_trip() {

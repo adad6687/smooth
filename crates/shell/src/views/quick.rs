@@ -11,8 +11,39 @@ const W: f32 = 384.0;
 const PAD: f32 = 16.0;
 const TRAY_COLS: usize = 8;
 
-fn tray(st: &State) -> Vec<usize> {
+fn all_tray(st: &State) -> Vec<usize> {
     st.tray.iter().enumerate().filter(|(_, i)| i.available()).map(|(i, _)| i).collect()
+}
+
+fn tray(st: &State) -> Vec<usize> {
+    all_tray(st).into_iter().filter(|&i| !st.cfg.bar.hidden_tray.contains(&st.tray[i].pin_key)).collect()
+}
+
+/// Pinned icons in their bar order, then unpinned visible icons, then hidden icons at the bottom.
+fn managed_tray(st: &State) -> Vec<usize> {
+    let available = all_tray(st);
+    let mut out = Vec::with_capacity(available.len());
+    for key in &st.cfg.bar.tray_pins {
+        if st.cfg.bar.hidden_tray.contains(key) {
+            continue;
+        }
+        if let Some(&i) = available.iter().find(|&&i| st.tray[i].pin_key == *key) {
+            if !out.contains(&i) {
+                out.push(i);
+            }
+        }
+    }
+    for &i in &available {
+        if !st.cfg.bar.hidden_tray.contains(&st.tray[i].pin_key) && !out.contains(&i) {
+            out.push(i);
+        }
+    }
+    for &i in &available {
+        if !out.contains(&i) {
+            out.push(i);
+        }
+    }
+    out
 }
 
 fn tray_label(st: &State, i: usize) -> String {
@@ -26,6 +57,14 @@ fn tray_label(st: &State, i: usize) -> String {
 
 pub(super) fn toggle_pin(key: String) -> Act {
     Act::Set(Rc::new(move |cfg| cfg.bar.toggle_tray_pin(&key)))
+}
+
+pub(super) fn toggle_hidden(key: String) -> Act {
+    Act::Set(Rc::new(move |cfg| cfg.bar.toggle_tray_hidden(&key)))
+}
+
+fn move_pin(key: String, visible: Vec<String>, delta: isize) -> Act {
+    Act::Set(Rc::new(move |cfg| cfg.bar.move_tray_pin(&key, &visible, delta)))
 }
 
 pub(super) fn tray_icon(ui: &mut Ui, i: usize, q: Rect) {
@@ -54,11 +93,12 @@ pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
     let h = match q {
         Quick::Main => {
             let sliders = 1.0 + brightness(st, ctx).is_some() as u8 as f32;
+            let any_tray = !all_tray(st).is_empty();
             let n = tray(st).len().div_ceil(TRAY_COLS) as f32;
-            PAD * 2.0 + 2.0 * 62.0 + 8.0 + 12.0 + sliders * 48.0 + 2.0 * 66.0 + 8.0 + 12.0 + if n > 0.0 { 28.0 + n * 42.0 + 8.0 } else { 0.0 } + 36.0
+            PAD * 2.0 + 2.0 * 62.0 + 8.0 + 12.0 + sliders * 48.0 + 2.0 * 66.0 + 8.0 + 12.0 + if any_tray { 28.0 + n * 42.0 + 8.0 } else { 0.0 } + 36.0
         }
         Quick::Wifi | Quick::Bluetooth => 440.0,
-        Quick::Tray => (PAD * 2.0 + 48.0 + tray(st).len().max(1) as f32 * 46.0).min(500.0),
+        Quick::Tray => (PAD * 2.0 + 48.0 + managed_tray(st).len().max(1) as f32 * 46.0).min(500.0),
         Quick::Sound => (PAD * 2.0 + 48.0 + 28.0 + st.sound.devices.len() as f32 * 44.0 + 44.0 + session_height(st)).min(620.0),
         Quick::Power => PAD * 2.0 + 48.0 + if st.battery.is_some() { 76.0 } else { 0.0 } + if st.mode.is_some() { 28.0 + 40.0 + 12.0 } else { 0.0 } + 28.0 + st.plans.len() as f32 * 42.0 + 44.0,
     };
@@ -72,7 +112,7 @@ pub fn draw(ui: &mut Ui, q: Quick) {
         Quick::Tray => {
             let mut a = a;
             head(ui, &mut a, tr("Show on the bar"), None);
-            let n = tray(ui.st).len();
+            let n = managed_tray(ui.st).len();
             if n == 0 {
                 ui.center(tr("No tray icons"), a, 13.0, 400, ui.c.dim);
             } else {
@@ -213,7 +253,7 @@ fn main(ui: &mut Ui, mut a: Rect) {
         shortcuts(ui, tiles);
     }
     let icons = tray(st);
-    if !icons.is_empty() {
+    if !all_tray(st).is_empty() {
         let mut heading = a.cut_top(28.0).inset(4.0, 0.0);
         let label = tr("Pin icons");
         let width = ui.p.measure(label, 13.0, 600) + 40.0;
@@ -367,18 +407,45 @@ pub fn body(ui: &mut Ui, q: Quick) {
     let mut a = ui.p.area();
     match q {
         Quick::Tray => {
-            for i in tray(st) {
+            let items = managed_tray(st);
+            let visible_pins: Vec<String> = items.iter().map(|&i| &st.tray[i].pin_key).filter(|key| !st.cfg.bar.hidden_tray.contains(*key) && st.cfg.bar.tray_pins.contains(*key)).cloned().collect();
+            for i in items {
                 let r = a.cut_top(46.0).inset(0.0, 2.0);
                 let key = st.tray[i].pin_key.clone();
                 let label = tray_label(st, i);
-                let on = st.cfg.bar.tray_pins.contains(&key);
+                let hidden = st.cfg.bar.hidden_tray.contains(&key);
+                let on = !hidden && st.cfg.bar.tray_pins.contains(&key);
                 ui.p.fill(r, 13.0, c.card);
-                ui.toggle(r, 12.0, 13.0, on, &label, toggle_pin(key));
+                ui.toggle(r, 12.0, 13.0, on, &label, toggle_pin(key.clone()));
                 let mut row = r.inset(12.0, 0.0);
                 ui.picture(&IconRef::File(format!("tray:{i}")), row.cut_left(22.0).center(16.0, 16.0));
                 row.cut_left(10.0);
-                row.cut_right(54.0);
-                ui.text(&label, row, 13.0, 500, c.text);
+                row.cut_right(48.0);
+                let hide_rect = row.cut_right(28.0).center(26.0, 26.0);
+                if hidden {
+                    ui.p.fill(hide_rect, 13.0, c.accent.alpha(0.18));
+                    ui.p.icon(g::HIDE, hide_rect, 14.0, c.accent);
+                    ui.spot(hide_rect, &format!("{}: {label}", tr("Show again")), 13.0, toggle_hidden(key.clone())).tip = Some(tr("Show again").into());
+                } else {
+                    ui.icon_button(hide_rect, g::HIDE, &format!("{}: {label}", tr("Hide from the bar")), toggle_hidden(key.clone())).tip = Some(tr("Hide from the bar").into());
+                }
+                row.cut_right(4.0);
+                if on && visible_pins.len() > 1 {
+                    let down = row.cut_right(26.0).center(24.0, 24.0);
+                    if st.cfg.bar.tray_pin_can_move(&key, &visible_pins, 1) {
+                        ui.icon_button(down, g::DOWN, &format!("{}: {label}", tr("Later")), move_pin(key.clone(), visible_pins.clone(), 1)).tip = Some(tr("Later").into());
+                    } else {
+                        ui.p.icon(g::DOWN, down, 14.0, c.faint.alpha(0.35));
+                    }
+                    let up = row.cut_right(26.0).center(24.0, 24.0);
+                    if st.cfg.bar.tray_pin_can_move(&key, &visible_pins, -1) {
+                        ui.icon_button(up, g::UP, &format!("{}: {label}", tr("Earlier")), move_pin(key.clone(), visible_pins.clone(), -1)).tip = Some(tr("Earlier").into());
+                    } else {
+                        ui.p.icon(g::UP, up, 14.0, c.faint.alpha(0.35));
+                    }
+                    row.cut_right(4.0);
+                }
+                ui.text(&label, row, 13.0, 500, if hidden { c.faint } else { c.text });
             }
         }
         Quick::Wifi => {
@@ -489,5 +556,25 @@ mod tests {
         st.sound.sessions = vec![smooth_platform::audio::Session { exe: String::new(), volume: 0.5, muted: false, playing: true }; 10];
         assert_eq!(size(&st, ctx, Quick::Main), closed);
         assert_eq!(session_height(&st), 560.0);
+    }
+
+    #[test]
+    fn managed_tray_orders_pinned_then_visible_then_hidden() {
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let mut st = State::new(Default::default(), look);
+        let item = |key: &str| {
+            let mut icon = smooth_platform::tray::Icon::default();
+            icon.hwnd = 1;
+            icon.uid = 1;
+            icon.tip = key.into();
+            icon.pin_key = key.into();
+            icon.image = Some(std::sync::Arc::new(smooth_platform::image::Pixels { w: 1, h: 1, bgra: vec![255; 4] }));
+            icon
+        };
+        st.tray = vec![item("unpinned"), item("hidden"), item("pin-b"), item("pin-a")];
+        st.cfg.bar.tray_pins = vec!["pin-a".into(), "pin-b".into()];
+        st.cfg.bar.hidden_tray = vec!["hidden".into()];
+        assert_eq!(tray(&st), vec![0, 2, 3]);
+        assert_eq!(managed_tray(&st), vec![3, 2, 0, 1]);
     }
 }
